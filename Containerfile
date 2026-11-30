@@ -55,7 +55,7 @@ FROM ${base} as base
 # the "implicit mtime on parent dirs" https://github.com/containers/composefs-rs/issues/132
 # issue.
 #
-# Pass extra_packages via --install if set (e.g. cloud-init for cloud images).
+# Pass each extra package with its own --install option.
 FROM base AS target-base
 ARG extra_packages
 # Workaround for https://github.com/coreos/rpm-ostree/pull/5597 (libdnf only
@@ -82,12 +82,15 @@ set -euo pipefail
 # An explicit cache keeps working files outside the temporary repository.
 mkdir -p /var/tmp/bootc-debug-cache
 
+set -- --manifest=standard --cachedir=/var/tmp/bootc-debug-cache
+for package in ${extra_packages:-}; do
+    set -- "$@" --install "$package"
+done
+
 build_status=0
 RPMOSTREE_PRESERVE_TMPDIR=on-fail \
   /usr/libexec/bootc-base-imagectl build-rootfs \
-    --manifest=standard \
-    --cachedir=/var/tmp/bootc-debug-cache \
-    ${extra_packages:+--install $extra_packages} \
+    "$@" \
     /target-rootfs \
   || build_status=$?
 
@@ -216,13 +219,16 @@ EORUN
 #firewall-offline-cmd --check-config
 #EORUN
 
+# Configure service startup before sealing the filesystem.
+RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    systemctl --root=/ enable flightctl-agent.service cockpit.socket && \
+    systemctl --root=/ mask bootc-fetch-apply-updates.timer
+
 # Sign systemd-boot with our Secure Boot key so UEFI firmware will load it.
 # MUST happen before the seal so the signed binary is part of the digest.
 # systemd-sbsign is part of the base systemd package (v257+) so it is already
 # present in the target rootfs — no bind-mounts or extra tools needed.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    systemctl --root=/ enable flightctl-agent.service cockpit.socket && \
-    systemctl --root=/ mask bootc-fetch-apply-updates.timer
     --mount=type=secret,id=secureboot_key \
     --mount=type=secret,id=secureboot_cert <<EORUN
 set -xeuo pipefail
