@@ -41,7 +41,7 @@
 ARG base=registry.redhat.io/rhel10/rhel-bootc:10.3
 # Extra packages to install into the sealed rootfs (space-separated).
 # Example: --build-arg extra_packages="cloud-init" for cloud images.
-ARG extra_packages="vim-enhanced"
+ARG extra_packages="vim-enhanced flightctl-agent tmux bash-completion cockpit"
 # Kernel console argument(s) baked into the UKI.
 # Override for different platforms, e.g. --build-arg console_kargs="console=ttyS0,115200"
 ARG console_kargs="console=hvc0,115200"
@@ -221,6 +221,8 @@ EORUN
 # systemd-sbsign is part of the base systemd package (v257+) so it is already
 # present in the target rootfs — no bind-mounts or extra tools needed.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    systemctl --root=/ enable flightctl-agent.service cockpit.socket && \
+    systemctl --root=/ mask bootc-fetch-apply-updates.timer
     --mount=type=secret,id=secureboot_key \
     --mount=type=secret,id=secureboot_cert <<EORUN
 set -xeuo pipefail
