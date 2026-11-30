@@ -58,6 +58,11 @@ FROM ${base} as base
 # Pass each extra package with its own --install option.
 FROM base AS target-base
 ARG extra_packages
+
+# Make flightctl-agent available to the rootfs build.
+RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    dnf config-manager --set-enabled edge-manager-1.4-for-rhel-10-x86_64-rpms
+
 # Workaround for https://github.com/coreos/rpm-ostree/pull/5597 (libdnf only
 # reads the first armor block from a key file). RHEL 10's
 # RPM-GPG-KEY-redhat-release contains three blocks (RSA, Ed448, ML-DSA);
