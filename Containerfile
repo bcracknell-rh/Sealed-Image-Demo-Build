@@ -223,7 +223,7 @@ set -euo pipefail
 if [ -s /run/secrets/flightctl_config ]; then
     install -D -o root -g root -m 0600 \
         /run/secrets/flightctl_config \
-        /etc/flightctl/config.yaml \
+        /etc/flightctl/config.yaml
     echo "Flightctl certificate added."
 else
     echo "No flightctl cert found."
