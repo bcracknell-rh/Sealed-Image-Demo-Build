@@ -51,6 +51,8 @@ gh secret set SECUREBOOT_KEY < /absolute/path/to/sb-db.key
 gh secret set SECUREBOOT_CERT < /absolute/path/to/db.crt
 ```
 
+Alternatively the above can be done using the Github webUI by copying the contents of the key files into the repo Settings > Secrets and variables > Actions > create two new repository secrets
+
 The workflow exposes these two secrets only to the Buildah build step, which maps them to build secret IDs `secureboot_key` and `secureboot_cert`. Signing commands read them from `/run/secrets/secureboot_key` and `/run/secrets/secureboot_cert`. They are not copied into image layers; the resulting signed EFI binaries are included in the image.
 
 Keep signing material outside the repository and build context. The existing `.gitignore` does not exclude key files. The target firmware must separately trust the signing certificate in its Secure Boot `db`; the workflow does not enroll certificates or configure firmware keys.
