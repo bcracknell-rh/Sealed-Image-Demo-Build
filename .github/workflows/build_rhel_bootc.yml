@@ -48,6 +48,13 @@ jobs:
       - name: Clone the repository
         uses: actions/checkout@v5
 
+      # buildah-build lowercases image tags, but its tags output preserves input casing.
+      # Normalize the input so push-to-registry receives the tags actually built.
+      - name: Normalize image tags
+        run: |
+          normalized_tags=$(printf '%s' "$TAGLIST" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+          printf 'TAGLIST=%s\n' "$normalized_tags" >> "$GITHUB_ENV"
+
       - name: Get container tools in UBI builder
         run: dnf -y install podman buildah skopeo
 
