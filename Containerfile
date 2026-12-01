@@ -19,8 +19,8 @@
 # (part of the base `systemd` package, v257+) is already present in the
 # target rootfs and is used to sign both the bootloader and the UKI — no
 # EPEL or CRB repositories are required anywhere in this build.
-# Only `systemd-boot-unsigned` (the boot loader binary that must be present at
-# install time) is installed into the sealed tree.
+# `systemd-boot-unsigned` and `flightctl-agent` (with its runtime dependencies)
+# are installed offline after the rootfs is reconstructed.
 #
 # Both the db private key and the db certificate are passed as build
 # secrets.  The cert is public, but using a secret mount avoids SELinux
@@ -41,7 +41,8 @@
 ARG base=registry.redhat.io/rhel10/rhel-bootc:10.3
 # Extra packages to install into the sealed rootfs (space-separated).
 # Example: --build-arg extra_packages="cloud-init" for cloud images.
-ARG extra_packages="vim-enhanced flightctl-agent tmux bash-completion cockpit"
+# flightctl-agent is installed separately: its scriptlets cannot run in compose.
+ARG extra_packages="vim-enhanced tmux bash-completion cockpit"
 # Kernel console argument(s) baked into the UKI.
 # Override for different platforms, e.g. --build-arg console_kargs="console=ttyS0,115200"
 ARG console_kargs="console=hvc0,115200"
@@ -58,10 +59,6 @@ FROM ${base} as base
 # Pass each extra package with its own --install option.
 FROM base AS target-base
 ARG extra_packages
-
-# Make flightctl-agent available to the rootfs build.
-RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    dnf config-manager --set-enabled edge-manager-1.4-for-rhel-10-x86_64-rpms
 
 # Workaround for https://github.com/coreos/rpm-ostree/pull/5597 (libdnf only
 # reads the first armor block from a key file). RHEL 10's
@@ -138,15 +135,20 @@ EOF
 
 
 # ---------------------------------------------------------------------------
-# Stage: boot-rpms — download the bootloader RPM that belongs in the final image
+# Stage: boot-rpms — download packages for the offline DNF installation
 # ---------------------------------------------------------------------------
-# Only systemd-boot-unsigned is needed in the sealed tree; it is the EFI
-# binary that firmware loads and which bootc installs onto the EFI partition.
-FROM base AS boot-rpms
-RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    mkdir -p /rpms && \
-    dnf -y install --downloadonly --downloaddir=/rpms systemd-boot-unsigned && \
-    dnf clean all
+# Resolve against the exact reconstructed package set used by base-rootfs.
+# --downloadonly does not run flightctl-agent's /var-writing scriptlets in the
+# rpm-ostree compose sandbox. They run later under native DNF with writable /var.
+FROM scratch AS boot-rpms
+COPY --from=target-base /target-rootfs/ /
+RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp <<'EORUN'
+set -xeuo pipefail
+mkdir -p /rpms
+dnf config-manager --set-enabled edge-manager-1.4-for-rhel-10-x86_64-rpms
+dnf -y install --downloadonly --downloaddir=/rpms systemd-boot-unsigned flightctl-agent
+dnf clean all
+EORUN
 
 # ---------------------------------------------------------------------------
 # Stage: tools — signing toolbox (never inherited by the final image)
@@ -161,7 +163,7 @@ RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     dnf clean all
 
 # ---------------------------------------------------------------------------
-# Stage: base-rootfs — clean rootfs + offline install of systemd-boot-unsigned
+# Stage: base-rootfs — clean rootfs + offline bootloader and agent installation
 # ---------------------------------------------------------------------------
 # The boot-rpms stage is bind-mounted so nothing extra lands in the sealed
 # tree. Signing tools are NOT installed here.
@@ -182,8 +184,18 @@ set -xeuo pipefail
 rpm -e bootupd shim-x64
 # Import the Red Hat signing keys up front: offline, dnf can't fetch them itself.
 rpm --import /run/keys/RPM-GPG-KEY-redhat-*
+# Keep the rootless application user's home in writable /var, without a mailbox.
+# Precreating it also avoids useradd side effects in the agent's %post script.
+useradd --system --add-subids-for-system --create-home --user-group \
+    --home-dir /var/home/flightctl --shell /bin/bash --no-log-init flightctl
+# Recreate the same account IDs if a deployment has locally modified /etc.
+# --add-subids-for-system allocates IDs needed by rootless Podman.
+printf 'g flightctl %s\nu flightctl %s:%s "Flight Control application user" /var/home/flightctl /bin/bash\n' \
+    "$(id -g flightctl)" "$(id -u flightctl)" "$(id -g flightctl)" \
+    > /usr/lib/sysusers.d/flightctl-sealed.conf
 # localpkg_gpgcheck enforces signatures on the local rpms (dnf leaves it off).
 dnf -y install --disablerepo='*' --setopt=localpkg_gpgcheck=1 /run/rpms/*.rpm
+rpm -q flightctl-agent
 dnf clean all
 EORUN
 
@@ -196,6 +208,9 @@ EORUN
 # sbsign is invoked from the `tools` bind-mount rather than installed here,
 # so the signing binary never becomes part of the sealed tree.
 FROM base-rootfs AS penultimate
+
+# Recreate the agent's mutable home and linger state after the /var scrub.
+COPY --chmod=0644 files/flightctl-sealed.conf /usr/lib/tmpfiles.d/flightctl-sealed.conf
 
 # composefs needs fs-verity, which on the root fs means ext4 here. Default to ext4
 # at install time via a bootc install config drop-in.
@@ -252,8 +267,9 @@ EORUN
 # Removing /var/lib outright leaves first-boot to create it before SELinux policy
 # is loaded, landing it unlabeled_t and breaking systemd-random-seed/tpm2-setup
 # (which race ahead of the post-policy tmpfiles pass) on the very first boot.
+# Agent home contents are recreated by flightctl-sealed.conf at boot.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
-    find /var/log /var/lib /var/cache -mindepth 1 -delete
+    find /var/log /var/lib /var/cache /var/home/flightctl -mindepth 1 -delete
 
 # ---------------------------------------------------------------------------
 # Stage: sealer — compute composefs digest and build the signed UKI
