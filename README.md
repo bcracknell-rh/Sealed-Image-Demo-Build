@@ -1,54 +1,97 @@
-# redhat-image-mode-actions
-## Template repo for Github Actions based builds of bootc images. 
-This repository is designed be used with the exercise in the redhat-cop/redhat-image-mode-demo repository. This template provides a sample Containerfile and workflow as a starting point for use in your own account. The workflow can be triggered in two ways, by creating a tag or manually. A manual trigger will set one of the tags to the branch name which may overwrite older manual builds.  For more information on the workflow design, refer to the exercise.
+# Sealed RHEL 10 bootc Image Build
 
-## Workflow variables to be aware of
-In the `env` section of the [.github/workflows/build_rhel_bootc.yml](.github/workflows/build_rhel_bootc.yml) file, there are several values that can be used to influence how the build is managed. They are injected as environment variables throughout the workflow. For this GitHub template, some of these are platform variables and others are secrets defined in the repository or by the platform. We attempt to keep these variables similar across all examples, the workflow file will have comments where platform specific changes are used.
+This repository uses GitHub Actions to build and publish sealed RHEL 10 bootc operating system images. The [Containerfile](Containerfile) defines the complete OS, its services, and a signed Unified Kernel Image (UKI) containing the composefs root filesystem digest. The [main workflow](.github/workflows/build_rhel_bootc.yml) builds the image and publishes it to GitHub Container Registry (GHCR).
 
-The following table describes all of the variables within the workflow:
+## Sealed image customisations
 
-| Variables | Description | Default Value | Customization Required |
-| --------- | ----------- | ------------- | ------ |
-| `SMDEV_CONTAINER_OFF` | Disables Subscription Manager within a container (Should not be modified) | `1` | No |
-| `RHT_ORGID` | Red Hat Subscription Manager Organization ID |  | Yes |
-| `RHT_ACT_KEY` | Red Hat Subscription Manager Activation Key |  | Yes |
-| `SOURCE_REGISTRY_HOST` | Hostname of the registry containing the source image | `registry.redhat.io` | No |
-| `SOURCE_REGISTRY_USER` | Username for the registry containing the base image |  | Yes |
-| `SOURCE_REGISTRY_PASSWORD` | Password for the registry containing the base image |  | Yes |
-| `CONTAINERFILE` | Containerfile to build | `Containerfile` | No |
-| `DEST_IMAGE` | Destination image namespace and repository for the build (such as `myrepo/myimage`) | `github-user/github-repo-name` | No |
-| `TAGLIST` | Space separated list of tags to include as part of the image | `latest`, short SHA of the commit, branch name | No |
-| `DEST_REGISTRY_HOST` | Hostname of the registry containing the built image | `ghcr.io` | No |
-| `DEST_REGISTRY_USER` | Username for the registry containing the built image | GitHub user | No |
-| `DEST_REGISTRY_PASSWORD` | Password for the registry containing the built image | User access token | No |
+The current build uses `registry.redhat.io/rhel10/rhel-bootc:10.3` and includes:
 
-## Using Red Hat accounts
-For RHEL, this template uses an *activation key* to get access to a subscription and a *service account* to get access to the terms based registry images. These are secrets defined within the repo settings.You can easily change the names of these in the repo and the workflow file to suit your own standards.
+- A root filesystem reconstructed with `bootc-base-imagectl build-rootfs --manifest=standard`, then copied into a `FROM scratch` stage.
+- A composefs digest embedded in a signed UKI. With Secure Boot configured to trust the signing certificate, the boot chain verifies the UKI and the OS image contents through composefs and fs-verity.
+- `systemd-boot` signed with the same key as the UKI. The build removes `bootupd` and `shim-x64`, and places the UKI in `/boot/EFI/Linux/` for bootc's composefs bootloader backend.
+- An ext4 default for the root filesystem, configured in `/usr/lib/bootc/install/00-ext4-default.toml`.
+- `vim-enhanced`, `tmux`, `bash-completion`, and `cockpit`, plus `flightctl-agent` from `edge-manager-1.4-for-rhel-10-x86_64-rpms`.
+- `flightctl-agent.service` and `cockpit.socket` enabled for boot, with `bootc-fetch-apply-updates.timer` masked so Edge Manager can control OS updates.
+- A `flightctl` account with subordinate UID/GID ranges for rootless Podman, a sysusers declaration, and [tmpfiles rules](files/flightctl-sealed.conf) to recreate its home and linger state at boot.
+- Build logs, caches, and mutable agent state scrubbed from `/var` before sealing. Runtime state is recreated separately from the sealed OS tree.
 
-## Accessing a subscription during build
+The default kernel console argument is `console=hvc0,115200`, and journald forwards logs to the console. The agent is installed and enabled; configure its enrollment separately for your Edge Manager server.
 
-To use packages from the RHEL repositories, the GHA runner will need to have subscription information available. This workflow will register the build container, execute the build, and then unregister as a final step. You will only be using the subscription for the duration of the build. To use `subscription-manager` in a pipeline like this, it's easiest to use an activation key. If you don't have a subscription already, the [No-cost RHEL for developers subscription](https://developers.redhat.com/products/rhel/download) is a good option.
+## How the build is sealed
 
-If you aren't familiar with activation keys, from the docs:
-> An activation key is a preshared authentication token that enables authorized users to register and auto-configure systems. Running a registration command with an activation key and organization  ID combination, instead of a username and password combination, increases security and facilitates automation.
+| Stage | Purpose |
+| --- | --- |
+| `target-base` | Reconstruct the standard RHEL rootfs and install the additional compose-compatible packages. |
+| `boot-rpms` | Enable the Edge Manager repository and download the bootloader, agent, and required dependencies against the reconstructed package set. |
+| `tools` | Install `systemd-ukify` for UKI generation. This stage is not inherited by the final image. |
+| `base-rootfs` | Install the downloaded RPMs offline with native DNF, including signature verification. The agent's post-install script runs here with writable `/var`, outside rpm-ostree's restricted compose sandbox. |
+| `penultimate` | Apply OS configuration and service enablement, sign systemd-boot, and scrub mutable build state. |
+| `sealer` | Compute the digest of the read-only `penultimate` tree, generate and sign the UKI, and run `bootc container lint --fatal-warnings`. |
+| Final image | Inherit `penultimate` and copy in the signed UKI. |
 
-[Creating an activation key in the console](https://docs.redhat.com/en/documentation/subscription_central/1-latest/html/getting_started_with_activation_keys_on_the_hybrid_cloud_console/assembly-creating-managing-activation-keys#proc-creating-act-keys-console_)
+Network access is used in the three preparation stages: `target-base`, `boot-rpms`, and `tools`. The later `RUN` instructions use `--network=none`.
 
-### Activation key secrets
-To use this template, the following two secrets need to be created as *Actions secrets and variables* with the appropriate values:
+Apply OS configuration changes, custom unit files, and `systemctl enable` commands in `penultimate` or an earlier stage, before sealing. Install `flightctl-agent` through the separate RPM download/offline installation path rather than adding it to `extra_packages`, because its post-install script writes to `/var`. Changes to the sealed filesystem after UKI generation would invalidate its embedded digest.
 
-* *RHT_ORGID* stores the Organization ID
-* *RHT_ACT_KEY* stores the Activation key name
+## Required GitHub Actions secrets
 
-## Getting access to the base image
-Unlike UBI, the bootc base image does require an account to access since this is a full RHEL host. To log into the registry during a pipeline build or other automation, you can [create a regitry service account](https://access.redhat.com/RegistryAuthentication#registry-service-accounts-for-shared-environments-4) in tne customer portal.
+Under **Settings → Secrets and variables → Actions → New repository secret**, create all six secrets below. `SECUREBOOT_KEY` and `SECUREBOOT_CERT` are the additional secrets required for the sealed build.
 
-### Token secrets
-To use this template, the following two secrets need to be created as *Actions secrets and variables* with the appropriate values:
+| Secret | Value |
+| --- | --- |
+| `RHT_ORGID` | Red Hat Subscription Management organisation ID. |
+| `RHT_ACT_KEY` | Activation key used to register the workflow's build container for package access. |
+| `SOURCE_REGISTRY_USER` | Red Hat registry service-account username for `registry.redhat.io`. |
+| `SOURCE_REGISTRY_PASSWORD` | Matching registry service-account password/token. |
+| `SECUREBOOT_KEY` | Complete PEM contents of the unencrypted private signing key used for systemd-boot and the UKI. |
+| `SECUREBOOT_CERT` | Complete PEM contents of the matching X.509 signing certificate. |
 
-* *SOURCE_REGISTRY_USER* stores the token username (has a "|" character in the name)
-* *SOURCE_REGISTRY_PASSWORD* stores the token password
+Paste the signing key and certificate as multiline PEM text, including their `BEGIN`/`END` lines and actual line breaks. The workflow expects the raw contents, without base64 encoding or literal `\n` escapes.
 
-## Other resources
+The workflow passes these values to Buildah as build secrets named `secureboot_key` and `secureboot_cert`. The private key is mounted only for signing and is not copied into the image. The certificate is public, but is also supplied through a secret mount; its public information is included in the signed boot artifacts. Deploying with Secure Boot requires the target firmware to trust the signing certificate. Firmware key enrollment is separate from this build workflow.
 
-This repository is one example of several](https://gitlab.com/redhat/cop/rhel/rhel-image-mode-cicd) for using common Continuous Integration and Continuous Delivery tools to produce image mode for RHEL instances.
+The Red Hat account and activation key must provide access to RHEL 10 BaseOS, AppStream, and the Edge Manager 1.4 repository. Registry credentials provide access to the base image; the subscription provides access to RPM content. The job unregisters its build container in an `always()` cleanup step.
+
+GitHub supplies `GITHUB_TOKEN` automatically for GHCR login and push; you do not need to create a personal access token secret. The image build job grants this token `packages: write`.
+
+## Running the main workflow
+
+1. Configure the six repository secrets above.
+2. Review the base image, Edge Manager repository, and console settings in the [Containerfile](Containerfile).
+3. Open **Actions → Build RHEL bootc image with GHA → Run workflow**, and select the branch to build. Pushing a Git tag also triggers the workflow.
+4. After a successful build and push, find the image in GHCR under `ghcr.io/<github-actor>/<repository-name>` in lowercase.
+
+The workflow publishes `latest`, the full commit SHA, and the branch or Git tag name from `github.ref_name`. It normalises tags to lowercase before building so the build and push actions use identical names. For manual builds, use a branch name that is also a valid image tag, such as `edge-manager`; avoid `/` in that name. Subsequent builds overwrite the `latest` and matching branch tags.
+
+The GitHub job runs in a privileged UBI 10 container with `fuse-overlayfs` configured for nested Podman/Buildah storage. Its build arguments grant the capabilities and `/dev/fuse` access needed by rootfs reconstruction.
+
+## Build and workflow settings
+
+Containerfile build arguments can be overridden with `--build-arg` locally or the build action's `build-args` input:
+
+| Build argument | Default | Purpose |
+| --- | --- | --- |
+| `base` | `registry.redhat.io/rhel10/rhel-bootc:10.3` | Source RHEL bootc image. |
+| `extra_packages` | `vim-enhanced tmux bash-completion cockpit` | Space-separated additional packages installed during rootfs reconstruction. |
+| `console_kargs` | `console=hvc0,115200` | Console argument(s) embedded in the UKI. |
+
+The Edge Manager repository is currently set directly in the `boot-rpms` stage. Adjust it to match your intended Edge Manager release and target architecture.
+
+The main workflow also defines these environment settings:
+
+| Setting | Default |
+| --- | --- |
+| `SMDEV_CONTAINER_OFF` | `1`; retain the workflow's Subscription Manager configuration. |
+| `SOURCE_REGISTRY_HOST` | `registry.redhat.io` |
+| `CONTAINERFILE` | `Containerfile` |
+| `DEST_IMAGE` | `${{ github.actor }}/${{ github.event.repository.name }}` |
+| `TAGLIST` | `latest ${{ github.sha }} ${{ github.ref_name }}`, lowercased before build. |
+| `DEST_REGISTRY_HOST` | `ghcr.io` |
+| `DEST_REGISTRY_USER` | `${{ github.actor }}` |
+| `DEST_REGISTRY_PASSWORD` | Automatically supplied `${{ secrets.GITHUB_TOKEN }}` |
+
+## Disk images and deployment
+
+The main workflow publishes the sealed OCI image. The repository also contains [QCOW2](.github/workflows/build_rhel_qcow2.yml) and [ISO](.github/workflows/build_rhel_iso.yml) helper workflows, plus [local build-host instructions](README-buildhost.md).
+
+These helpers retain settings from the earlier demo: the QCOW2 workflow specifies `bootc_default_fs: xfs`, and [config.toml](config.toml), consumed by the ISO workflow, specifies an XFS root. Adapt those settings to the sealed build's ext4 requirement before using them for deployment. The helper workflows run independently of the main build, so the source image tag must already exist in GHCR before a disk-image build starts.
