@@ -37,6 +37,9 @@ jobs:
       DEST_REGISTRY_USER: "${{ github.actor }}"
       DEST_REGISTRY_PASSWORD: "${{ secrets.GITHUB_TOKEN }}"
 
+      # Certificate for registration with RHEM
+      FLIGHTCTL_CONFIG_YAML: "${{ secrets.FLIGHTCTL_CONFIG_YAML }}"
+
     container:
       image: registry.access.redhat.com/ubi10/ubi
       options: --privileged
@@ -102,6 +105,7 @@ jobs:
         env:
           SECUREBOOT_KEY: ${{ secrets.SECUREBOOT_KEY }}
           SECUREBOOT_CERT: ${{ secrets.SECUREBOOT_CERT }}
+          FLIGHTCTL_CONFIG_YAML: ${{ secrets.FLIGHTCTL_CONFIG_YAML }}
         with:
           image: ${{ env.DEST_IMAGE }}
           tags: ${{ env.TAGLIST }}
@@ -109,6 +113,7 @@ jobs:
           extra-args: |
             --secret=id=secureboot_key,env=SECUREBOOT_KEY
             --secret=id=secureboot_cert,env=SECUREBOOT_CERT
+            --secret=id=flightctl_config,env=FLIGHTCTL_CONFIG_YAML
             --cap-add=all
             --security-opt=label=type:container_runtime_t
             --security-opt=seccomp=unconfined

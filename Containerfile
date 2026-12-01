@@ -212,6 +212,24 @@ FROM base-rootfs AS penultimate
 # Recreate the agent's mutable home and linger state after the /var scrub.
 COPY --chmod=0644 files/flightctl-sealed.conf /usr/lib/tmpfiles.d/flightctl-sealed.conf
 
+
+# Check if flightctl_config secret is populated. If it is then write it to /etc/flightctl/config.yaml
+RUN --network=none \
+    --mount=type=tmpfs,target=/run \
+    --mount=type=tmpfs,target=/tmp \
+    --mount=type=secret,id=flightctl_config,required=false <<'EOF'
+set -euo pipefail
+
+if [ -s /run/secrets/flightctl_config ]; then
+    install -D -o root -g root -m 0600\
+        /run/secrets/flightctl_config \
+        /etc/flightctl/config.yaml \
+    echo "Flightctl certificate added."
+else
+    echo "No flightctl cert found."
+fi
+EOF
+
 # composefs needs fs-verity, which on the root fs means ext4 here. Default to ext4
 # at install time via a bootc install config drop-in.
 RUN --network=none --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp <<EORUN
