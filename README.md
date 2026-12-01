@@ -1,54 +1,161 @@
-# redhat-image-mode-actions
-## Template repo for Github Actions based builds of bootc images. 
-This repository is designed be used with the exercise in the redhat-cop/redhat-image-mode-demo repository. This template provides a sample Containerfile and workflow as a starting point for use in your own account. The workflow can be triggered in two ways, by creating a tag or manually. A manual trigger will set one of the tags to the branch name which may overwrite older manual builds.  For more information on the workflow design, refer to the exercise.
+# Sealed RHEL 10 bootc image build
 
-## Workflow variables to be aware of
-In the `env` section of the [.github/workflows/build_rhel_bootc.yml](.github/workflows/build_rhel_bootc.yml) file, there are several values that can be used to influence how the build is managed. They are injected as environment variables throughout the workflow. For this GitHub template, some of these are platform variables and others are secrets defined in the repository or by the platform. We attempt to keep these variables similar across all examples, the workflow file will have comments where platform specific changes are used.
+This repository builds a sealed RHEL 10 bootc operating system image and publishes it to GitHub Container Registry (GHCR) using GitHub Actions. It extends the original image mode build template with a composefs root filesystem, a signed systemd-boot bootloader, and a signed Unified Kernel Image (UKI).
 
-The following table describes all of the variables within the workflow:
+The main build uses [Containerfile](Containerfile) and [.github/workflows/build_rhel_bootc.yml](.github/workflows/build_rhel_bootc.yml). Its default base image is `registry.redhat.io/rhel10/rhel-bootc:10.3`.
 
-| Variables | Description | Default Value | Customization Required |
-| --------- | ----------- | ------------- | ------ |
-| `SMDEV_CONTAINER_OFF` | Disables Subscription Manager within a container (Should not be modified) | `1` | No |
-| `RHT_ORGID` | Red Hat Subscription Manager Organization ID |  | Yes |
-| `RHT_ACT_KEY` | Red Hat Subscription Manager Activation Key |  | Yes |
-| `SOURCE_REGISTRY_HOST` | Hostname of the registry containing the source image | `registry.redhat.io` | No |
-| `SOURCE_REGISTRY_USER` | Username for the registry containing the base image |  | Yes |
-| `SOURCE_REGISTRY_PASSWORD` | Password for the registry containing the base image |  | Yes |
-| `CONTAINERFILE` | Containerfile to build | `Containerfile` | No |
-| `DEST_IMAGE` | Destination image namespace and repository for the build (such as `myrepo/myimage`) | `github-user/github-repo-name` | No |
-| `TAGLIST` | Space separated list of tags to include as part of the image | `latest`, short SHA of the commit, branch name | No |
-| `DEST_REGISTRY_HOST` | Hostname of the registry containing the built image | `ghcr.io` | No |
-| `DEST_REGISTRY_USER` | Username for the registry containing the built image | GitHub user | No |
-| `DEST_REGISTRY_PASSWORD` | Password for the registry containing the built image | User access token | No |
+## What sealing adds
 
-## Using Red Hat accounts
-For RHEL, this template uses an *activation key* to get access to a subscription and a *service account* to get access to the terms based registry images. These are secrets defined within the repo settings.You can easily change the names of these in the repo and the workflow file to suit your own standards.
+The build computes a composefs digest of the prepared filesystem and embeds it in the UKI alongside the kernel, initramfs, and kernel command line. Both systemd-boot and the UKI are signed with your Secure Boot key. With that certificate trusted by the target's UEFI firmware and Secure Boot enabled, the boot chain authenticates the expected filesystem digest; composefs and fs-verity verify the image contents. See the upstream [sealed image documentation](https://bootc.dev/bootc/building/bootc-sealed-images.7.html).
 
-## Accessing a subscription during build
+Sealing protects integrity; it does not encrypt the image or mutable application data. Runtime state such as `/var` is outside the sealed image content. Secure Boot must be enabled to authenticate the UKI: booting with it disabled loses that link in the trust chain.
 
-To use packages from the RHEL repositories, the GHA runner will need to have subscription information available. This workflow will register the build container, execute the build, and then unregister as a final step. You will only be using the subscription for the duration of the build. To use `subscription-manager` in a pipeline like this, it's easiest to use an activation key. If you don't have a subscription already, the [No-cost RHEL for developers subscription](https://developers.redhat.com/products/rhel/download) is a good option.
+## Containerfile stages
 
-If you aren't familiar with activation keys, from the docs:
-> An activation key is a preshared authentication token that enables authorized users to register and auto-configure systems. Running a registration command with an activation key and organization  ID combination, instead of a username and password combination, increases security and facilitates automation.
+The filesystem must be prepared before its digest is calculated. The build uses separate stages so the UKI assembly toolbox and temporary build files stay out of the final filesystem.
 
-[Creating an activation key in the console](https://docs.redhat.com/en/documentation/subscription_central/1-latest/html/getting_started_with_activation_keys_on_the_hybrid_cloud_console/assembly-creating-managing-activation-keys#proc-creating-act-keys-console_)
+| Stage | Purpose |
+| --- | --- |
+| `base` | Select the RHEL 10 bootc base image. |
+| `target-base` | Split the Red Hat RPM public key bundle into individual keys, then reconstruct a clean filesystem with `bootc-base-imagectl build-rootfs --manifest=standard`. Install `extra_packages` here. |
+| `boot-rpms` | Download `systemd-boot-unsigned` and any required RPM dependencies for installation without network access. |
+| `tools` | Install `systemd-ukify` into a separate build toolbox. This stage is not inherited by the final image. |
+| `base-rootfs` | Start `FROM scratch`, copy the reconstructed filesystem, remove `bootupd` and `shim-x64`, and install the downloaded bootloader RPMs offline with signature checking enabled. |
+| `penultimate` | Set ext4 as the default installation filesystem, apply host configuration, sign systemd-boot, and clear package bookkeeping from `/var/log`, `/var/lib`, and `/var/cache` while retaining the directories. |
+| `sealer` | Mount `penultimate` read-only, use its `bootc container ukify` to calculate the digest and create the signed UKI, then run `bootc container lint --rootfs /target --fatal-warnings`. |
+| Final image | Inherit `penultimate` and copy only the generated UKI to `/boot/EFI/Linux/<kernel-version>.efi`. Add the bootc container metadata and init command. |
 
-### Activation key secrets
-To use this template, the following two secrets need to be created as *Actions secrets and variables* with the appropriate values:
+Network access is used in `target-base`, `boot-rpms`, and `tools`. Every subsequent `RUN` explicitly uses `--network=none`. The signed bootloader is included in the tree before the digest is calculated. `systemd-sbsign` comes from the base systemd package; `systemd-ukify` is installed only in `tools` from RHEL AppStream. No EPEL or CRB repository is used.
 
-* *RHT_ORGID* stores the Organization ID
-* *RHT_ACT_KEY* stores the Activation key name
+## Configure GitHub Actions
 
-## Getting access to the base image
-Unlike UBI, the bootc base image does require an account to access since this is a full RHEL host. To log into the registry during a pipeline build or other automation, you can [create a regitry service account](https://access.redhat.com/RegistryAuthentication#registry-service-accounts-for-shared-environments-4) in tne customer portal.
+Use this repository as a template or fork it into your GitHub account, enable Actions, and configure the following repository secrets under **Settings → Secrets and variables → Actions**.
 
-### Token secrets
-To use this template, the following two secrets need to be created as *Actions secrets and variables* with the appropriate values:
+| Secret | Required value |
+| --- | --- |
+| `RHT_ORGID` | Red Hat organization ID for subscription registration. |
+| `RHT_ACT_KEY` | Activation key name granting access to the required RHEL repositories. |
+| `SOURCE_REGISTRY_USER` | Registry service account username for `registry.redhat.io`. |
+| `SOURCE_REGISTRY_PASSWORD` | Registry service account password/token. |
+| `SECUREBOOT_KEY` | Complete PEM contents of the Secure Boot signing private key, usable without an interactive passphrase prompt. |
+| `SECUREBOOT_CERT` | Complete PEM contents of the matching X.509 signing certificate. |
 
-* *SOURCE_REGISTRY_USER* stores the token username (has a "|" character in the name)
-* *SOURCE_REGISTRY_PASSWORD* stores the token password
+Subscription access and registry access are separate: the activation key enables RHEL package access during the build, while the registry service account permits pulling the base image. See Red Hat's [activation key guide](https://docs.redhat.com/en/documentation/subscription_central/1-latest/html/getting_started_with_activation_keys_on_the_hybrid_cloud_console/assembly-creating-managing-activation-keys#proc-creating-act-keys-console_) and [registry authentication guide](https://access.redhat.com/RegistryAuthentication#registry-service-accounts-for-shared-environments-4).
 
-## Other resources
+### Secure Boot signing material
 
-This repository is one example of several](https://gitlab.com/redhat/cop/rhel/rhel-image-mode-cicd) for using common Continuous Integration and Continuous Delivery tools to produce image mode for RHEL instances.
+Supply your UEFI Secure Boot `db` signing key and its matching certificate. The secrets contain the file contents, including the PEM headers and footers, rather than paths or base64-encoded copies. For example, with GitHub CLI authenticated to your repository:
+
+```bash
+gh secret set SECUREBOOT_KEY < /absolute/path/to/sb-db.key
+gh secret set SECUREBOOT_CERT < /absolute/path/to/db.crt
+```
+
+The workflow exposes these two secrets only to the Buildah build step, which maps them to build secret IDs `secureboot_key` and `secureboot_cert`. Signing commands read them from `/run/secrets/secureboot_key` and `/run/secrets/secureboot_cert`. They are not copied into image layers; the resulting signed EFI binaries are included in the image.
+
+Keep signing material outside the repository and build context. The existing `.gitignore` does not exclude key files. The target firmware must separately trust the signing certificate in its Secure Boot `db`; the workflow does not enroll certificates or configure firmware keys.
+
+GitHub supplies `GITHUB_TOKEN` automatically for GHCR authentication. The main workflow requests `contents: write` and `packages: write`; ensure your repository or organization allows those workflow permissions and that the token can write to the destination package.
+
+## Run the OS image build
+
+In **Actions**, select **Build RHEL bootc image with GHA**, choose **Run workflow**, and select the branch to build. Alternatively, pushing any Git tag triggers the workflow. Ordinary branch pushes do not trigger it.
+
+The job runs in a privileged UBI 10 container on `ubuntu-latest`. It installs Podman, Buildah, Skopeo, and `fuse-overlayfs`, configures nested container storage, registers for subscription access, builds the image, and pushes it to GHCR. Subscription cleanup uses `if: always()` to attempt unregistration even if an earlier step fails.
+
+The build grants extra capabilities and access to `/dev/fuse`, uses chroot isolation, and relaxes SELinux, seccomp, and AppArmor restrictions for the build step. These settings support the nested containers and bubblewrap operations used to reconstruct the root filesystem.
+
+By default, the destination is:
+
+```text
+ghcr.io/<github.actor>/<repository-name>:<tag>
+```
+
+Each successful build publishes these tags:
+
+| Tag | Value |
+| --- | --- |
+| `latest` | Replaced by each successful build. |
+| Commit | Full `${{ github.sha }}` of the build, not a shortened SHA. |
+| Ref | `${{ github.ref_name }}`: the selected branch for a manual run, or the Git tag for a tag push. |
+
+The namespace comes from the actor running the workflow, which may differ from the repository owner in a shared repository. Review `DEST_IMAGE` for your intended GHCR namespace. Use lowercase image names and ref names that are valid container tags, such as `main` or `v1.0.0`; refs containing `/` are unsuitable for the current tag configuration. A manual rebuild of the same branch replaces its branch tag.
+
+### Main workflow settings
+
+These values are defined in the workflow's `env` block rather than read from repository Actions variables.
+
+| Setting | Current value or source |
+| --- | --- |
+| `SMDEV_CONTAINER_OFF` | `1`; disables Subscription Manager container passthrough. |
+| `RHT_ORGID`, `RHT_ACT_KEY` | Corresponding repository secrets. |
+| `SOURCE_REGISTRY_HOST` | `registry.redhat.io`. |
+| `SOURCE_REGISTRY_USER`, `SOURCE_REGISTRY_PASSWORD` | Corresponding repository secrets. |
+| `CONTAINERFILE` | `Containerfile`. |
+| `DEST_IMAGE` | `${{ github.actor }}/${{ github.event.repository.name }}`. |
+| `TAGLIST` | `latest ${{ github.sha }} ${{ github.ref_name }}`. |
+| `DEST_REGISTRY_HOST` | `ghcr.io`. |
+| `DEST_REGISTRY_USER`, `DEST_REGISTRY_PASSWORD` | `${{ github.actor }}` and `${{ secrets.GITHUB_TOKEN }}`. |
+
+## Customize and rebuild
+
+The Containerfile accepts these build arguments:
+
+| Argument | Default | Purpose |
+| --- | --- | --- |
+| `base` | `registry.redhat.io/rhel10/rhel-bootc:10.3` | Base image used by the build stages. |
+| `extra_packages` | `vim-enhanced` | Space-separated extra packages installed while reconstructing the target filesystem. |
+| `console_kargs` | `console=hvc0,115200` | Console argument baked into the signed UKI. For a serial console, use an appropriate value such as `console=ttyS0,115200`. |
+
+The GitHub workflow currently uses these defaults. To override them in CI, add `build-args` to the `redhat-actions/buildah-build@v3` step. Additional application files and host configuration belong in `penultimate`, before the bootloader signing and `/var` cleanup steps. Fetch additional packages in the network-enabled stages so later stages can remain offline.
+
+Any change to sealed filesystem content or the UKI command line requires rebuilding the image and signing a new UKI. Keep the final stage limited to adding the generated UKI and container metadata; filesystem changes after sealing can invalidate the embedded digest.
+
+### Local container build
+
+On a suitably configured Linux host with rootful Podman, RHEL package entitlement access, and registry authentication, the equivalent container build is:
+
+```bash
+sudo podman login registry.redhat.io
+sudo podman build \
+  --cap-add=all \
+  --security-opt=label=type:container_runtime_t \
+  --device /dev/fuse \
+  --secret id=secureboot_key,src=/absolute/path/to/sb-db.key \
+  --secret id=secureboot_cert,src=/absolute/path/to/db.crt \
+  --build-arg extra_packages="vim-enhanced" \
+  --build-arg console_kargs="console=ttyS0,115200" \
+  -f Containerfile \
+  -t localhost/sealed-host:latest .
+```
+
+This builds the OCI operating system image. Installing it to a disk is a separate step. The Containerfile comments mention a Justfile, but this repository does not include one; invoke Podman directly or use the Actions workflow.
+
+## Deployment requirements and verification
+
+The current Containerfile signs the x86_64 systemd-boot EFI binary. Deploy to a compatible UEFI system or VM with the signing certificate trusted and Secure Boot enabled. Use an ext4 backing root filesystem with fs-verity enabled. The image sets this installation default in `/usr/lib/bootc/install/00-ext4-default.toml`; explicit disk-builder configuration must agree with it. XFS cannot provide the fs-verity enforcement required by this sealed image. See the upstream [composefs backend documentation](https://bootc.dev/bootc/bootc-composefs.7.html).
+
+After installation and boot, inspect the running deployment:
+
+```bash
+sudo bootc status
+sudo bootctl status
+cat /proc/cmdline
+```
+
+Confirm the expected image in `bootc status`, systemd-boot and enabled Secure Boot in `bootctl status`, and a composefs digest argument in the kernel command line. The digest argument's spelling depends on the bootc version. These checks complement the build-time lint; a successful container build alone does not verify firmware enrollment or a booted deployment.
+
+## Disk and ISO workflows: changes still needed
+
+The repository also contains disk-image workflows inherited from the basic image mode build. Their current settings need alignment before using them for sealed deployments:
+
+| File | Current behavior and limitation |
+| --- | --- |
+| [build_rhel_qcow2.yml](.github/workflows/build_rhel_qcow2.yml) | Reads the GHCR image tagged with `github.ref_name`, requests `bootc_default_fs: xfs`, and uploads `output/disk.qcow2` as artifact `rhel-images`. It does not read `config.toml`. Change the root filesystem to ext4 and verify sealed UKI support in the selected builder. |
+| [build_rhel_iso.yml](.github/workflows/build_rhel_iso.yml) | Reads the GHCR image tagged with `github.ref_name`, runs the RHEL 10 bootc image builder with `config.toml`, and uploads `installer.iso` as artifact `rhel-images`. Its mounted disk configuration still specifies an XFS root. |
+| [config.toml](config.toml) | Defines an LVM disk layout with an XFS root logical volume. The root needs ext4 with fs-verity support for this image. |
+| [Containerfile.containerdisk](Containerfile.containerdisk) | Wraps the QCOW2 at `/disk/` for OpenShift Virtualization. The QCOW2 workflow publishes it to the same GHCR repository with tags `latestdiskimage` and `github.sha`. The SHA tag overlaps the OS image's tag and can overwrite it. |
+
+All three workflows respond independently to tag pushes and manual dispatch. There is no dependency ensuring that the OS image is published before QCOW2 or ISO conversion starts. For a controlled run, build and publish the OS image first, then manually run a conversion workflow against the same ref after correcting its sealed-image settings. Use separate image repositories or distinct tags for OS images and container disks to avoid the SHA tag collision.
+
+[README-buildhost.md](README-buildhost.md) and [configure-build-host.yml](configure-build-host.yml) retain older RHEL 9 builder and upstream repository references; they are not a current sealed-image setup guide. [Containerfile.httpd](Containerfile.httpd) is a separate legacy application example and is not used by the main workflow.
