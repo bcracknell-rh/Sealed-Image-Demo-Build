@@ -221,7 +221,7 @@ RUN --network=none \
 set -euo pipefail
 
 if [ -s /run/secrets/flightctl_config ]; then
-    install -D -o root -g root -m 0600\
+    install -D -o root -g root -m 0600 \
         /run/secrets/flightctl_config \
         /etc/flightctl/config.yaml \
     echo "Flightctl certificate added."
